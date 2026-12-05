@@ -1,0 +1,17 @@
+# Render.com blueprint.
+# IMPORTANT: the disk below is what keeps accounts, models and results after a restart, redeploy or idle sleep.
+# Disks need a paid instance (starter or higher). On the free plan there is no disk, so everything is erased and
+# people can no longer sign in. The app shows a red warning when it detects this.
+services:
+  - type: web
+    name: churn-platform
+    runtime: docker
+    plan: starter
+    healthCheckPath: /api/health
+    disk: { name: churn-data, mountPath: /data, sizeGB: 1 }
+    envVars:
+      - { key: DATA_DIR, value: /data }
+      - { key: SECRET_KEY, generateValue: true }     # keeps sign-ins valid across restarts
+      - { key: GROQ_API_KEY, sync: false }           # secret 2: the AI (the app still works without it)
+      - { key: SMTP_PASSWORD, sync: false }          # secret 3: email (a Gmail App Password)
+      - { key: SMTP_USER, sync: false }              # the sending address, for example you@gmail.com (not secret)

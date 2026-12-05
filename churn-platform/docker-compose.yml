@@ -1,0 +1,12 @@
+services:
+  churn:
+    build: .
+    ports: ["8000:8000"]
+    env_file: backend/.env
+    environment:
+      DATA_DIR: /data
+    volumes:
+      - churn-data:/data
+    restart: unless-stopped
+volumes:
+  churn-data:
