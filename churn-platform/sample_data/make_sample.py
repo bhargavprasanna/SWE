@@ -21,14 +21,3 @@ od, ab, rt, ds, tk = r.poisson(12, N), r.uniform(0, 1, N), r.poisson(1.5, N), r.
 pd.DataFrame(dict(cust_id=[f"A{k}" for k in range(N)], membership=r.choice(["Standard", "Prime"], N, p=[.6, .4]), orders_placed=od, cart_abandon_rate=ab.round(2), returns=rt, days_since_last_order=ds,
     avg_order_value=np.round(r.normal(45, 15, N).clip(5), 2), support_tickets=tk, Left=churn(-1.5 - .12*od + 1.2*ab + .25*rt + .012*ds + .3*tk) == 1)).to_csv("amazon_customers.csv", index=False)
 d.drop(columns="churn").to_csv("customers_no_labels.csv", index=False); print("generated 5 CSVs")
-
-
-# ---- extra examples for the schema check / general AI (derived from the files above) --------------------
-if __name__ == "__main__":
-    import pandas as pd
-    here = __import__("pathlib").Path(__file__).parent
-    nf = pd.read_csv(here / "netflix_users.csv")
-    nf.drop(columns=[c for c in nf.columns if c.lower() in ("churned", "ischurned", "churn", "exited")]).head(300).to_csv(here / "unrelated_example.csv", index=False)
-    pd.read_csv(here / "customers_no_labels.csv").rename(columns={
-        "tenure_months": "months_active", "monthly_charges": "monthly_bill", "logins_30d": "sessions_last_30_days",
-        "payment_issues": "late_payments", "support_contacts": "help_tickets"}).to_csv(here / "renamed_columns_example.csv", index=False)

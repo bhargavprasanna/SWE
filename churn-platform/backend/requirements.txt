@@ -1,4 +1,4 @@
-fastapi>=0.115,<0.140
+fastapi>=0.115
 uvicorn[standard]>=0.30
 python-multipart>=0.0.9
 pandas>=2.2
@@ -11,3 +11,4 @@ langchain>=1.0
 langchain-core>=1.0
 langchain-groq>=1.0
 langgraph>=1.0
+psycopg[binary]>=3.1

@@ -21,11 +21,11 @@ import pandas as pd
 from pydantic import BaseModel, Field
 from sklearn.base import clone
 from sklearn.calibration import CalibratedClassifierCV
-from sklearn.ensemble import ExtraTreesClassifier, GradientBoostingClassifier, RandomForestClassifier, StackingClassifier, VotingClassifier
+from sklearn.ensemble import RandomForestClassifier, StackingClassifier, VotingClassifier
 from sklearn.inspection import permutation_importance
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score, balanced_accuracy_score, f1_score, precision_score, recall_score, roc_auc_score
-from sklearn.model_selection import cross_val_score, train_test_split
+from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score, roc_auc_score
+from sklearn.model_selection import train_test_split
 from sklearn.naive_bayes import GaussianNB
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
@@ -150,8 +150,6 @@ class DataAgent(Agent):
 def build_candidates(n: int) -> dict:
     base = {
         "random_forest": RandomForestClassifier(200, class_weight="balanced", random_state=42, n_jobs=-1),
-        "extra_trees": ExtraTreesClassifier(200, class_weight="balanced", random_state=42, n_jobs=-1),
-        "gradient_boosting": GradientBoostingClassifier(random_state=42),
         "logistic_regression": make_pipeline(StandardScaler(), LogisticRegression(max_iter=2000, class_weight="balanced")),
         "naive_bayes": make_pipeline(StandardScaler(), GaussianNB()),
         "svm": make_pipeline(StandardScaler(), CalibratedClassifierCV(SVC(class_weight="balanced", random_state=42), cv=3, ensemble=False)),
@@ -165,7 +163,7 @@ def build_candidates(n: int) -> dict:
 
 
 class MLAgent(Agent):
-    """Trains eight candidates (6 base + 2 ensembles), selects the best on held-out ROC-AUC (cross-validated AUC is reported too)."""
+    """Trains six candidates (4 base + 2 ensembles), selects the best on held-out ROC-AUC."""
     name = "MLAgent"
 
     def execute(self, ctx):
@@ -183,13 +181,9 @@ class MLAgent(Agent):
                 pred = (p >= .5).astype(int)
                 fitted[k] = mdl
                 res[k] = {a: round(float(b), 3) for a, b in dict(
-                    accuracy=accuracy_score(yte, pred), balanced_accuracy=balanced_accuracy_score(yte, pred), recall=recall_score(yte, pred),
+                    accuracy=accuracy_score(yte, pred), recall=recall_score(yte, pred),
                     precision=precision_score(yte, pred, zero_division=0), f1=f1_score(yte, pred),
                     roc_auc=roc_auc_score(yte, p)).items()}
-                try:        # stability check on the training part only (the stacking ensemble already cross-validates internally)
-                    res[k]["cv_auc"] = None if k == "ensemble_stacking" else round(float(cross_val_score(clone(mdl), Xtr, ytr, cv=3, scoring="roc_auc").mean()), 3)
-                except Exception:
-                    res[k]["cv_auc"] = None
             best = max(res, key=lambda k: (res[k]["roc_auc"], res[k]["f1"]))
             pi = permutation_importance(fitted[best], Xte, yte, scoring="roc_auc", n_repeats=3, random_state=42, n_jobs=1).importances_mean
             imp = np.clip(pi, 0, None)
@@ -342,7 +336,7 @@ class MonitorAgent(Agent):
     @staticmethod
     def _notify(ctx, alerts):
         owner = storage.get_user(ctx.get("owner") or "")
-        to = owner["email"] if owner else ""             # the client's own sign-in address; one client's alerts never reach another
+        to = owner["email"] if owner and EMAIL_RE.match(owner["email"]) else ""      # only when their username is an email address; never another client's
         if not to or (alerts["at_risk_count"] == 0 and alerts["drift"]["status"] == "stable"):
             return {"sent": False, "reason": "no account email" if not to else "nothing to report"}
         top = "\n".join(f"  - {i['customer_id']}: score {i['score']} ({i['reason']})" for i in alerts["items"][:10])

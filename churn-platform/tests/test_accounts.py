@@ -1,11 +1,11 @@
-"""Accounts (normal email + password only), per-user isolation, per-user models and the separate test-file flow."""
+"""Accounts (username + password stored by the server), per-user isolation, per-user models, the test-file schema check and general AI."""
 import io
 
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
-from app import auth
+from app import auth, storage
 from app.main import app
 from conftest import SAMPLES, client, new_client, predict, train, upload  # noqa: F401
 
@@ -24,46 +24,48 @@ def test_every_data_endpoint_requires_sign_in():
     assert anon.get("/api/health").json()["login_required"] is True
 
 
-def test_signup_login_and_validation():
+def test_sign_up_with_a_username_and_no_email():
     c = TestClient(app)
-    ok = c.post("/api/auth/signup", json={"email": "New.User@Example.com", "password": "password123", "name": "New"})
-    assert ok.status_code == 200 and ok.json()["user"]["email"] == "new.user@example.com"
-    assert c.post("/api/auth/signup", json={"email": "new.user@example.com", "password": "password123"}).status_code == 409
-    assert c.post("/api/auth/signup", json={"email": "nope", "password": "password123"}).status_code == 400
-    assert c.post("/api/auth/signup", json={"email": "x@example.com", "password": "short"}).status_code == 400
-    assert c.post("/api/auth/login", json={"email": "new.user@example.com", "password": "wrong-pass"}).status_code == 401
-    good = c.post("/api/auth/login", json={"email": "NEW.user@example.com", "password": "password123"})
+    ok = c.post("/api/auth/signup", json={"username": "Asha.R", "password": "password123", "name": "Asha"})
+    assert ok.status_code == 200 and ok.json()["user"]["username"] == "asha.r" and "email" not in ok.json()["user"]
+    assert c.post("/api/auth/signup", json={"username": "asha.R", "password": "password123"}).status_code == 409        # taken (any capitals)
+    for bad in ("ab", "has space", "x" * 41, "-start", ""):
+        assert c.post("/api/auth/signup", json={"username": bad, "password": "password123"}).status_code == 400, bad
+    assert c.post("/api/auth/signup", json={"username": "other-name", "password": "short"}).status_code == 400
+    assert c.post("/api/auth/login", json={"username": "asha.r", "password": "wrong-pass"}).status_code == 401
+    good = c.post("/api/auth/login", json={"username": "ASHA.r", "password": "password123"})
     me = c.get("/api/auth/me", headers={"Authorization": "Bearer " + good.json()["token"]}).json()
-    assert me["email"] == "new.user@example.com" and me["has_password"] and "google" not in me
+    assert me["username"] == "asha.r" and me["name"] == "Asha"
 
 
 def test_login_is_throttled():
     c = TestClient(app)
-    c.post("/api/auth/signup", json={"email": "slow@example.com", "password": "password123"})
-    codes = [c.post("/api/auth/login", json={"email": "slow@example.com", "password": f"bad-pass-{i}"}).status_code for i in range(9)]
+    c.post("/api/auth/signup", json={"username": "slowuser", "password": "password123"})
+    codes = [c.post("/api/auth/login", json={"username": "slowuser", "password": f"bad-pass-{i}"}).status_code for i in range(9)]
     assert codes[0] == 401 and codes[-1] == 429
-
-
-def test_there_is_no_google_or_passwordless_sign_in():
-    c = TestClient(app)
-    assert "google_client_id" not in c.get("/api/auth/config").json()
-    assert c.post("/api/auth/google", json={"credential": "x"}).status_code in (404, 405)
-    assert c.post("/api/auth/code/verify", json={"email": "a@example.com", "code": "123456"}).status_code in (404, 405)
-    assert not hasattr(auth, "google_login") and not hasattr(auth, "signin_with_code")
-
-
-def test_first_account_is_the_administrator():
-    first = TestClient(app)
-    r = first.post("/api/auth/signup", json={"email": "someone.else@example.com", "password": "password123"}).json()
-    assert r["user"]["role"] in ("admin", "client")        # admin only if it really was the first account on this server
-    storage_mod = __import__("app.storage", fromlist=["storage"])
-    storage_mod.run_sql("DELETE FROM users WHERE email='someone.else@example.com'")
-    assert auth.role_for("anyone@example.com") == "client"      # accounts already exist, so a newcomer is a client
 
 
 def test_signup_can_be_closed(monkeypatch):
     monkeypatch.setenv("ALLOW_SIGNUP", "false")
-    assert TestClient(app).post("/api/auth/signup", json={"email": "late@example.com", "password": "password123"}).status_code == 403
+    assert TestClient(app).post("/api/auth/signup", json={"username": "late-comer", "password": "password123"}).status_code == 403
+
+
+def test_users_can_change_their_own_password():
+    c = new_client("changer@example.com", "Changer")
+    assert c.post("/api/auth/password", json={"current": "wrong-one-1", "password": "brand-new-pass"}).status_code == 401
+    assert c.post("/api/auth/password", json={"current": "password123", "password": "short"}).status_code == 400
+    assert c.post("/api/auth/password", json={"current": "password123", "password": "brand-new-pass"}).status_code == 200
+    anon = TestClient(app)
+    assert anon.post("/api/auth/login", json={"username": "changer@example.com", "password": "password123"}).status_code == 401
+    assert anon.post("/api/auth/login", json={"username": "changer@example.com", "password": "brand-new-pass"}).status_code == 200
+
+
+def test_there_is_no_email_based_sign_in_or_reset():
+    c = TestClient(app)
+    for path in ("/api/auth/google", "/api/auth/code", "/api/auth/code/verify", "/api/auth/verify", "/api/auth/reset"):
+        assert c.post(path, json={"credential": "x", "email": "a@b.com", "code": "1", "password": "x"}).status_code in (404, 405), path
+    cfg = c.get("/api/auth/config").json()
+    assert "google_client_id" not in cfg and "forgot_password" not in cfg
 
 
 def test_each_client_only_sees_their_own_data(client):
@@ -133,73 +135,47 @@ def test_deleting_an_account_removes_only_that_users_data():
     assert len(stay.get("/api/datasets").json()) == 1
 
 
-# ------------------------------------------------ email codes (need a working mail account on the server)
-@pytest.fixture
-def mail(monkeypatch):
-    sent = []
-    monkeypatch.setenv("SMTP_PASSWORD", "app-password-for-tests")       # the password is what switches email on
-    monkeypatch.setenv("SMTP_USER", "app@test.invalid")
-    monkeypatch.setattr(auth.mailer, "send_one", lambda to, subject, body: sent.append((to, subject, body)) or {"status": "sent"})
-    auth._sends.clear()
-    return sent
+def test_temporary_storage_is_reported(monkeypatch):
+    from app import main
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.delenv("DATA_PERSISTENT", raising=False)
+    monkeypatch.setattr(main.os if hasattr(main, "os") else __import__("os"), "stat", lambda p: type("S", (), {"st_dev": 1})())
+    assert TestClient(app).get("/api/auth/config").json()["ephemeral_storage"] is True
+    monkeypatch.setenv("DATA_PERSISTENT", "true")
+    assert TestClient(app).get("/api/auth/config").json()["ephemeral_storage"] is False
 
 
-def code_in(sent):
-    import re
-    return re.search(r"\b(\d{6})\b", sent[-1][2]).group(1)
+def test_general_ai_estimate_for_a_file_that_does_not_fit(client, trained):
+    _, run = trained
+    mid = run["result"]["model_id"]
+    df = pd.DataFrame({"user": [f"u{i}" for i in range(300)], "months_active": range(300), "late_payments": [i % 4 for i in range(300)],
+                       "tickets": [i % 5 for i in range(300)], "logins": [(i * 7) % 40 for i in range(300)]})
+    d = client.post("/api/datasets", data={"purpose": "test"}, files={"file": ("other.csv", io.BytesIO(df.to_csv(index=False).encode()), "text/csv")}).json()
+    assert client.get(f"/api/models/{mid}/check/{d['id']}").json()["status"] == "mismatch"
+    assert client.post("/api/predict", json={"dataset_id": d["id"], "model_id": mid}).status_code == 400            # the trained model refuses it
+    models_before = len(client.get("/api/models").json())
+    p = predict(client, d["id"], general=True)
+    assert p["state"] == "Completed" and p["result"]["general"] is True and p["result"]["records"] == 300
+    assert len(client.get("/api/models").json()) == models_before                                                  # nothing is saved as a model
+    assert client.post(f"/api/predictions/{p['id']}/offers/generate").status_code == 200                           # drafts work on it too
+    bad = client.post("/api/datasets", files={"file": ("b.csv", io.BytesIO(b"foo,bar\n1,2\n3,4\n"), "text/csv")}).json()
+    assert predict(client, bad["id"], general=True)["state"] == "Failed"                                           # a clear failure, not a crash
 
 
-def expire_cooldown():
-    storage_mod = __import__("app.storage", fromlist=["storage"])
-    storage_mod.run_sql("UPDATE email_codes SET created=0")
-    auth._sends.clear()
-
-
-def test_email_codes_are_unavailable_without_a_mail_account():
+def test_accounts_are_kept_in_the_database_and_found_again_after_a_restart():
     c = TestClient(app)
-    assert c.get("/api/auth/config").json()["email_codes"] is False
-    assert c.post("/api/auth/code", json={"email": "x@example.com", "purpose": "reset"}).status_code == 503
-    assert "token" in c.post("/api/auth/signup", json={"email": "instant@example.com", "password": "password123"}).json()   # no inbox check possible
+    c.post("/api/auth/signup", json={"username": "returning", "password": "password123", "name": "Back"})
+    again = TestClient(app).post("/api/auth/login", json={"username": "Returning", "password": "password123"})
+    assert again.status_code == 200 and again.json()["user"]["name"] == "Back"
+    assert storage.get_user_by_name("returning")["pw"].startswith("scrypt$")                 # stored hashed, never as typed
 
 
-def test_sign_up_must_confirm_the_email_when_mail_is_on(mail):
-    c = TestClient(app)
-    assert c.get("/api/auth/config").json()["email_codes"] is True
-    r = c.post("/api/auth/signup", json={"email": "Fresh.User@Gmail.com", "password": "password123", "name": "Fresh"}).json()
-    assert r == {"verify_required": True, "email": "fresh.user@gmail.com"} and mail[-1][0] == "fresh.user@gmail.com"
-    again = c.post("/api/auth/login", json={"email": "fresh.user@gmail.com", "password": "password123"}).json()
-    assert again["verify_required"] is True and len(mail) == 1                      # no second email inside the cooldown
-    assert c.post("/api/auth/verify", json={"email": "fresh.user@gmail.com", "code": "000000"}).status_code == 400
-    ok = c.post("/api/auth/verify", json={"email": "fresh.user@gmail.com", "code": code_in(mail)})
-    assert ok.status_code == 200 and ok.json()["token"]
-    assert c.post("/api/auth/login", json={"email": "fresh.user@gmail.com", "password": "password123"}).json()["token"]
-
-
-def test_forgot_password_with_an_emailed_code(mail):
-    c = TestClient(app)
-    c.post("/api/auth/signup", json={"email": "forgetful@example.com", "password": "old-password-1"})
-    c.post("/api/auth/verify", json={"email": "forgetful@example.com", "code": code_in(mail)})
-    expire_cooldown()
-    n = len(mail)
-    assert c.post("/api/auth/code", json={"email": "ghost@example.com", "purpose": "reset"}).json() == {"sent": True} and len(mail) == n   # same answer, no email
-    assert c.post("/api/auth/code", json={"email": "forgetful@example.com", "purpose": "reset"}).json() == {"sent": True} and len(mail) == n + 1
-    code = code_in(mail)
-    assert c.post("/api/auth/reset", json={"email": "forgetful@example.com", "code": code, "password": "short"}).status_code == 400
-    ok = c.post("/api/auth/reset", json={"email": "forgetful@example.com", "code": code, "password": "a-brand-new-pass"})
-    assert ok.status_code == 200 and ok.json()["token"]
-    assert c.post("/api/auth/login", json={"email": "forgetful@example.com", "password": "old-password-1"}).status_code == 401
-    assert c.post("/api/auth/login", json={"email": "forgetful@example.com", "password": "a-brand-new-pass"}).status_code == 200
-    assert c.post("/api/auth/reset", json={"email": "forgetful@example.com", "code": code, "password": "yet-another-pass"}).status_code == 400   # a code works once
-
-
-def test_sign_in_codes_no_longer_exist_but_reset_codes_lock_after_wrong_tries(mail):
-    c = TestClient(app)
-    c.post("/api/auth/signup", json={"email": "locked@example.com", "password": "password123"})
-    c.post("/api/auth/verify", json={"email": "locked@example.com", "code": code_in(mail)})
-    expire_cooldown()
-    assert c.post("/api/auth/code", json={"email": "newbie@gmail.com", "purpose": "signin"}).status_code == 400      # passwordless sign-in is gone
-    c.post("/api/auth/code", json={"email": "locked@example.com", "purpose": "reset"})
-    good = code_in(mail)
-    for _ in range(5):
-        assert c.post("/api/auth/reset", json={"email": "locked@example.com", "code": "111111", "password": "a-brand-new-pass"}).status_code in (400, 429)
-    assert c.post("/api/auth/reset", json={"email": "locked@example.com", "code": good, "password": "a-brand-new-pass"}).status_code in (400, 429)
+def test_an_external_database_keeps_accounts_when_the_local_disk_is_erased(monkeypatch):
+    """DATABASE_URL (a free external Postgres) holds the accounts. Verified here with a stand-in only, not a real Postgres."""
+    calls = []
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user:pw@example.invalid/db")
+    monkeypatch.setattr(storage, "_acct", lambda sql, args=(), fetch="none": calls.append(sql) or ([] if fetch == "all" else None))
+    assert storage.external_db() == "postgresql://user:pw@example.invalid/db"
+    assert TestClient(app).get("/api/auth/config").json()["accounts_kept"] is True
+    monkeypatch.delenv("DATABASE_URL")
+    assert storage.external_db() is None

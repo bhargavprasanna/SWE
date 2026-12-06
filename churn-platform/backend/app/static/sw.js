@@ -1,6 +1,6 @@
 // Minimal service worker: caches the app shell so the PWA opens instantly. API calls are never cached.
-const CACHE = "churn-shell-v6";
-const SHELL = ["/", "/static/app.js", "/static/icon-192.png", "/manifest.webmanifest"];
+const CACHE = "churn-shell-v4";
+const SHELL = ["/", "/static/app.css", "/static/app.js", "/static/icon-192.png", "/manifest.webmanifest"];
 self.addEventListener("install", e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())); });
 self.addEventListener("activate", e => { e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim())); });
 self.addEventListener("fetch", e => {

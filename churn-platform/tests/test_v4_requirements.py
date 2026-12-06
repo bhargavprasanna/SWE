@@ -32,16 +32,16 @@ def crm_calls(monkeypatch):
 
 
 def test_admin_role_and_disabling_accounts(monkeypatch):
-    monkeypatch.setenv("ADMIN_EMAILS", "boss@example.com")
+    monkeypatch.setenv("ADMIN_USERS", "boss@example.com")
     boss, user = new_client("boss@example.com", "Boss"), new_client("worker@example.com", "Worker")
     assert boss.get("/api/auth/me").json()["role"] == "admin" and user.get("/api/auth/me").json()["role"] == "client"
     assert user.get("/api/admin/users").status_code == 403
     rows = boss.get("/api/admin/users").json()
-    assert any(r["email"] == "worker@example.com" for r in rows) and all("customers" not in json.dumps(r) for r in rows)
-    wid = next(r["id"] for r in rows if r["email"] == "worker@example.com")
+    assert any(r["username"] == "worker@example.com" for r in rows) and all("customers" not in json.dumps(r) for r in rows)
+    wid = next(r["id"] for r in rows if r["username"] == "worker@example.com")
     assert boss.post(f"/api/admin/users/{wid}/disable").status_code == 200
     assert user.get("/api/datasets").status_code == 403
-    assert TestClient(app).post("/api/auth/login", json={"email": "worker@example.com", "password": "password123"}).status_code == 403
+    assert TestClient(app).post("/api/auth/login", json={"username": "worker@example.com", "password": "password123"}).status_code == 403
     me = boss.get("/api/auth/me").json()
     assert boss.post(f"/api/admin/users/{me['id']}/disable").status_code == 400
     assert boss.post(f"/api/admin/users/{wid}/enable").status_code == 200 and user.get("/api/datasets").status_code == 200

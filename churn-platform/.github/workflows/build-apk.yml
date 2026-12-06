@@ -16,7 +16,7 @@ jobs:
       - uses: android-actions/setup-android@v3
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: "8.7" }
-      - name: Restore signing key (optional; only needed for Play Store updates)
+      - name: Restore signing key (optional; only needed to publish updates, for example on the Play Store)
         env:
           KS: ${{ secrets.KEYSTORE_BASE64 }}
         run: |

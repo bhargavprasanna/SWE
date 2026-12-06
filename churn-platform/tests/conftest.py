@@ -9,7 +9,7 @@ ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="churn-test-")
 os.environ["DISABLE_SCHEDULER"] = "1"
-for k in ("GROQ_API_KEY", "SMTP_HOST", "SMTP_FROM", "SMTP_USER", "SMTP_PASSWORD", "API_KEY", "ALERT_EMAIL_TO", "STRIPE_API_KEY", "ALLOW_SIGNUP", "ADMIN_EMAILS", "ALLOW_PRIVATE_CRM", "ALLOW_INSECURE_CRM"):
+for k in ("GROQ_API_KEY", "SMTP_HOST", "SMTP_FROM", "API_KEY", "ALERT_EMAIL_TO", "STRIPE_API_KEY", "ALLOW_SIGNUP", "ADMIN_EMAILS", "ADMIN_USERS", "DATABASE_URL", "ALLOW_PRIVATE_CRM", "ALLOW_INSECURE_CRM"):
     os.environ.pop(k, None)
 os.environ["EMAIL_DELAY_MS"] = "0"
 
@@ -24,12 +24,10 @@ SAMPLES = ROOT / "sample_data"
 TESTER = "tester@example.com"
 
 
-def new_client(email: str = TESTER, name: str = "Tester") -> TestClient:
+def new_client(username: str = TESTER, name: str = "Tester") -> TestClient:
     """A client signed in as its own user (each user has private datasets, models and results)."""
     c = TestClient(app)
-    r = c.post("/api/auth/signup", json={"email": email, "password": "password123", "name": name})
-    if r.status_code == 409:                      # the account already exists in this test session: sign in instead
-        r = c.post("/api/auth/login", json={"email": email, "password": "password123"})
+    r = c.post("/api/auth/signup", json={"username": username, "password": "password123", "name": name})
     assert r.status_code == 200, r.text
     c.headers.update({"Authorization": "Bearer " + r.json()["token"]})
     return c
@@ -58,8 +56,8 @@ def train(client, ds_id):
     return client.get(f"/api/runs/{rid}").json()
 
 
-def predict(client, ds_id, model_id=None, allow_partial=False):
-    body = {"dataset_id": ds_id, "allow_partial": allow_partial, **({"model_id": model_id} if model_id else {})}
+def predict(client, ds_id, model_id=None, allow_partial=False, general=False):
+    body = {"dataset_id": ds_id, "allow_partial": allow_partial, "general": general, **({"model_id": model_id} if model_id else {})}
     rid = client.post("/api/predict", json=body).json()["run_id"]
     return client.get(f"/api/runs/{rid}").json()
 

@@ -14,8 +14,9 @@ import pandas as pd
 from langgraph.graph import END, START, StateGraph
 
 from . import agents as A
-from . import crm, general_ai, llm, storage
+from . import crm, llm, storage
 from .errors import TransientError, ValidationError
+from .features import detect_roles
 from .settings import data_dir
 from .storage import audit, now, step
 
@@ -135,8 +136,7 @@ def run_training(run_id: str) -> None:
         activate = active is None or b["mode"] == "trained_model"
         summary = {"version": b["version"], "n_features": len(b["feature_names"]), "domain": b["spec"]["domain"],
                    "ai_review": b.get("ai_review"), "quality": ctx["quality"], "trained_on_rows": ctx["quality"]["records"],
-                   "top_features": [b["feature_names"][i] for i in np.argsort(-b["imp"])[:5]],
-                   "top_features_weights": [[b["feature_names"][i], round(float(b["imp"][i]), 4)] for i in np.argsort(-b["imp"])[:6]]}
+                   "top_features": [b["feature_names"][i] for i in np.argsort(-b["imp"])[:5]]}
         storage.run_sql("INSERT INTO models(id,name,created,dataset_id,mode,metrics,summary,path,active,owner) VALUES(?,?,?,?,?,?,?,?,?,?)",
                         (mid, b["version"], now(), run["dataset_id"], b["mode"], storage.J(b["metrics"]), storage.J(summary), str(path), 0, run["owner"]))
         if activate:
@@ -151,71 +151,50 @@ def run_training(run_id: str) -> None:
 
 
 # -------------------------------------------------------------- 2. PREDICT
-def _prepare_general(run_id: str, bundle: dict, raw: pd.DataFrame):
-    """General-AI fallback for a file that does not match the model. Returns (bundle, frame, info)."""
-    from .features import schema_check
-    step(run_id, "GeneralAI", "running")
-    gm = general_ai.build_mapping(bundle["spec"], raw)
-    info = {"requested": True, "ai_used": gm["ai_used"] and llm.groq_configured(), "coverage": gm["coverage"],
-            "mapping": [{"model_column": m, "file_column": p["file_column"], "by": p["by"], "confidence": p["confidence"]}
-                        for m, p in gm["pairs"].items() if m != p["file_column"]],
-            "unmatched": gm["unmatched"]}
-    remapped = general_ai.remap(raw, gm["pairs"])
-    chk = schema_check(bundle["spec"], remapped)
-    if chk["status"] != "mismatch" and gm["coverage"] >= general_ai.MIN_COVERAGE:      # too many guessed-at columns make a trained model's score meaningless
-        info["strategy"] = "mapped"
-        info["summary"] = (f"{len(info['mapping'])} column(s) of your file were matched to the trained model's columns"
-                           + (" with Groq's help" if info["ai_used"] else "") + "; the trained model scored your customers."
-                           + (f" {len(gm['unmatched'])} column(s) had no match and used training medians." if gm["unmatched"] else ""))
-        step(run_id, "GeneralAI", "done", "columns matched" + (" (Groq)" if info["ai_used"] else ""))
-        return bundle, remapped, info
-    # too little in common: score the file on its own columns with transparent rules (never trains on it)
-    try:
-        ctx = _run_graph([A.DataAgent(), A.MLAgent()], run_id, {"raw": general_ai.strip_labels(raw), "mode": "fit"})
-    except Exception as e:
-        raise ValidationError("The general AI could not find columns in this file that describe customer behaviour "
-                              "(for example usage, tenure, payments or support contacts), so it cannot estimate churn. "
-                              f"Upload a file of customers with such columns. ({str(e)[:120]})")
-    info["strategy"] = "fresh"
-    info["summary"] = ("This file does not share enough columns with your trained model, so the general AI scored it on its own "
-                       "columns with transparent rules" + (" (Groq interpreted the columns)" if llm.groq_configured() else "")
-                       + ". Treat these scores as an estimate: they are not validated against past churn.")
-    step(run_id, "GeneralAI", "done", "scored on the file's own columns")
-    return ctx["bundle"], raw, info
-
-
-def run_prediction(run_id: str, general: bool = False) -> None:
+def run_prediction(run_id: str) -> None:
     def body():
-        t0 = time.perf_counter()
         run = storage.get_run(run_id)
-        audit(run_id, "prediction_started", engine="langgraph", model=run["model_id"], general_ai=general)
-        bundle = load_bundle(run["model_id"])
-        raw = load_dataset(run["dataset_id"])
-        gen = None
-        if general:
-            bundle, raw, gen = _prepare_general(run_id, bundle, raw)
-            audit(run_id, "general_ai_used", strategy=gen["strategy"], coverage=gen["coverage"], groq=gen["ai_used"])
-        ctx = _run_graph([A.DataAgent(), A.RiskAgent(), A.MonitorAgent(), A.InsightAgent()], run_id,
-                         {"raw": raw, "mode": "apply", "bundle": bundle})
-        rows = [(run_id, a["customer_id"], a["plan"], a["churn_score"], a["risk_level"], storage.J(a["top_factors"]),
-                 a["monthly_charges"], a["clv_band"]) for a in ctx["assessments"]]
-        storage.many("INSERT OR REPLACE INTO assessments VALUES(?,?,?,?,?,?,?,?)", rows)
-        c = ctx["contacts"]
-        storage.many("INSERT OR REPLACE INTO contacts VALUES(?,?,?,?,?,?)",
-                     [(run_id, cid, v.get("email", ""), v.get("name", ""), v.get("phone", ""), v.get("consent", "")) for cid, v in c.items()])
-        dash = ctx["dashboard"]
-        dash["agentic_workflow"] = {"engine": "LangGraph", "agents": ["DataAgent", "RiskAgent", "MonitorAgent", "InsightAgent"],
-                                    "llm_provider": "Groq" if llm.groq_configured() else "Not configured (local fallbacks)",
-                                    "llm_model": llm.model_name() if llm.groq_configured() else None}
-        secs = max(time.perf_counter() - t0, 1e-6)
-        perf = {"seconds": round(secs, 2), "customers_per_second": round(len(rows) / secs, 1), "ms_per_customer": round(1000 * secs / max(len(rows), 1), 2)}
-        storage.update_run(run_id, state="Completed", finished=now(),
-                           result={"dashboard": dash, "alerts": ctx["alerts"], "contact_columns": ctx["quality"]["contact_columns"],
-                                   "records": len(rows), "performance": perf, "automation": {}, "general_ai": gen})
-        audit(run_id, "scored", customers=len(rows), high=dash["high"], drift=dash["drift"]["status"], seconds=perf["seconds"],
-              model=dash["model"]["version"], n=len(rows))
-        _automation(run_id, run, ctx)
+        audit(run_id, "prediction_started", engine="langgraph", model=run["model_id"])
+        _score(run_id, run, load_bundle(run["model_id"]), general=False)
     _finish(run_id, body)
+
+
+def run_general_prediction(run_id: str) -> None:
+    """'General AI' estimate for a file that does not fit the user's trained model. The file's own columns are read (with the language
+    model's help when a key is set), customers are scored with the built-in general model, and nothing is learned from the user's labels."""
+    def body():
+        run = storage.get_run(run_id)
+        audit(run_id, "general_prediction_started", dataset=run["dataset_id"])
+        raw = load_dataset(run["dataset_id"])
+        roles = detect_roles(raw)
+        raw = raw.drop(columns=[c for c, r in roles.items() if r == "label" and c in raw.columns])     # never train on a label here
+        ctx = _run_graph([A.DataAgent(), A.MLAgent(), A.ModelReviewAgent()], run_id, {"raw": raw, "mode": "fit"})
+        _score(run_id, run, ctx["bundle"], general=True)
+    _finish(run_id, body)
+
+
+def _score(run_id: str, run: dict, bundle: dict, general: bool) -> None:
+    t0 = time.perf_counter()
+    raw = load_dataset(run["dataset_id"])
+    ctx = _run_graph([A.DataAgent(), A.RiskAgent(), A.MonitorAgent(), A.InsightAgent()], run_id,
+                     {"raw": raw, "mode": "apply", "bundle": bundle})
+    rows = [(run_id, a["customer_id"], a["plan"], a["churn_score"], a["risk_level"], storage.J(a["top_factors"]),
+             a["monthly_charges"], a["clv_band"]) for a in ctx["assessments"]]
+    storage.many("INSERT OR REPLACE INTO assessments VALUES(?,?,?,?,?,?,?,?)", rows)
+    c = ctx["contacts"]
+    storage.many("INSERT OR REPLACE INTO contacts VALUES(?,?,?,?,?,?)",
+                 [(run_id, cid, v.get("email", ""), v.get("name", ""), v.get("phone", ""), v.get("consent", "")) for cid, v in c.items()])
+    dash = ctx["dashboard"]
+    dash["agentic_workflow"] = {"engine": "LangGraph", "agents": ["DataAgent", "RiskAgent", "MonitorAgent", "InsightAgent"],
+                                "llm_provider": "Groq" if llm.groq_configured() else "Not configured (local fallbacks)",
+                                "llm_model": llm.model_name() if llm.groq_configured() else None}
+    secs = max(time.perf_counter() - t0, 1e-6)
+    perf = {"seconds": round(secs, 2), "customers_per_second": round(len(rows) / secs, 1), "ms_per_customer": round(1000 * secs / max(len(rows), 1), 2)}
+    storage.update_run(run_id, state="Completed", finished=now(),
+                       result={"dashboard": dash, "alerts": ctx["alerts"], "contact_columns": ctx["quality"]["contact_columns"],
+                               "records": len(rows), "performance": perf, "automation": {}, "general": general})
+    audit(run_id, "scored", customers=len(rows), high=dash["high"], drift=dash["drift"]["status"], seconds=perf["seconds"])
+    _automation(run_id, run, ctx)
 
 
 # ------------------------------------------------- automation (FR-02/04/05)

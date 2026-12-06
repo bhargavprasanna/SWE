@@ -156,33 +156,79 @@ def set_config(owner: str, updates: dict) -> dict:
     return cfg
 
 
-# ---- users ----------------------------------------------------------------
-def list_users() -> list:
-    """Admin overview: account facts and usage counts only, never customer data."""
-    return q("""SELECT u.id,u.email,u.name,u.role,u.disabled,u.created,u.last_login,
-                (SELECT COUNT(*) FROM datasets d WHERE d.owner=u.id) AS datasets,
-                (SELECT COUNT(*) FROM models m WHERE m.owner=u.id) AS models,
-                (SELECT COUNT(*) FROM runs r WHERE r.owner=u.id) AS runs
-                FROM users u ORDER BY u.created""")
+# ---- accounts ---------------------------------------------------------------
+USER_COLS = "id,email,name,pw,created,last_login,role,disabled"      # `email` holds the username (kept for older databases)
+USERS_DDL = ("CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT, pw TEXT, created TEXT, "
+             "last_login TEXT, role TEXT DEFAULT 'client', disabled INTEGER DEFAULT 0)")
+_pg_ready = False
+
+
+def external_db() -> Optional[str]:
+    """DATABASE_URL of a free external Postgres. Accounts stored there survive restarts on hosts that erase their own disk."""
+    from .settings import env
+    url = env("DATABASE_URL").strip()
+    return url if url.startswith(("postgres://", "postgresql://")) else None
+
+
+def _acct(sql: str, args=(), fetch: str = "none"):
+    """Run SQL against the ACCOUNTS database: the external Postgres when DATABASE_URL is set, otherwise the local SQLite file."""
+    url = external_db()
+    if not url:
+        if fetch == "all":
+            return q(sql, args)
+        if fetch == "one":
+            return q1(sql, args)
+        run_sql(sql, args)
+        return None
+    global _pg_ready
+    import psycopg
+    from psycopg.rows import dict_row
+    with psycopg.connect(url, autocommit=True, row_factory=dict_row, connect_timeout=10) as c:
+        if not _pg_ready:
+            c.execute(USERS_DDL)
+            _pg_ready = True
+        cur = c.execute(sql.replace("?", "%s"), tuple(args))
+        if fetch == "all":
+            return [dict(r) for r in cur.fetchall()]
+        if fetch == "one":
+            r = cur.fetchone()
+            return dict(r) if r else None
+    return None
 
 
 def get_user(uid: str) -> Optional[dict]:
-    return q1("SELECT id,email,name,google_sub,created,pw,role,disabled,verified FROM users WHERE id=?", (uid,))
+    return _acct(f"SELECT {USER_COLS} FROM users WHERE id=?", (uid,), "one")
 
 
-def get_user_by_email(email: str) -> Optional[dict]:
-    return q1("SELECT id,email,name,google_sub,created,pw,role,disabled,verified FROM users WHERE email=?", (email,))
+def get_user_by_name(username: str) -> Optional[dict]:
+    return _acct(f"SELECT {USER_COLS} FROM users WHERE email=?", (username,), "one")
 
 
-def create_user(email: str, name: str, pw_hash: str = "", google_sub: str = "", role: str = "client", verified: int = 1) -> dict:
+get_user_by_email = get_user_by_name          # older name, still used by tests and scripts
+
+
+def create_user(username: str, name: str, pw_hash: str, role: str = "client") -> dict:
     uid = new_id("usr")
-    run_sql("INSERT INTO users(id,email,name,pw,google_sub,created,last_login,role,disabled,verified) VALUES(?,?,?,?,?,?,?,?,0,?)", (uid, email, name, pw_hash, google_sub, now(), now(), role, verified))
+    _acct("INSERT INTO users(id,email,name,pw,created,last_login,role,disabled) VALUES(?,?,?,?,?,?,?,0)", (uid, username, name, pw_hash, now(), now(), role))
     return get_user(uid)
 
 
+def set_user(uid: str, **fields) -> None:
+    ok = {"pw", "role", "disabled", "name", "last_login"}
+    fields = {k: v for k, v in fields.items() if k in ok}
+    if fields:
+        _acct(f"UPDATE users SET {', '.join(k + '=?' for k in fields)} WHERE id=?", (*fields.values(), uid))
+
+
 def touch_login(uid: str, **kw) -> None:
-    sets = ["last_login=?"] + [f"{k}=?" for k in kw]
-    run_sql(f"UPDATE users SET {', '.join(sets)} WHERE id=?", (now(), *kw.values(), uid))
+    set_user(uid, last_login=now(), **kw)
+
+
+def list_users() -> list:
+    """Admin overview: account facts and usage counts only, never customer data."""
+    users = _acct(f"SELECT {USER_COLS} FROM users ORDER BY created", fetch="all")
+    counts = {t: {r["owner"]: r["n"] for r in q(f"SELECT owner, COUNT(*) n FROM {t} GROUP BY owner")} for t in ("datasets", "models", "runs")}
+    return [{**u, **{t: counts[t].get(u["id"], 0) for t in counts}} for u in users]
 
 
 def delete_user_data(uid: str) -> None:
@@ -197,13 +243,12 @@ def delete_user_data(uid: str) -> None:
                 c.execute(f"DELETE FROM {t} WHERE run_id IN ({ph})", chunk)
         for t in ("crm_pushes", "crm_connections", "runs", "datasets", "models", "user_config"):
             c.execute(f"DELETE FROM {t} WHERE owner=?", (uid,))
-        c.execute("DELETE FROM email_codes WHERE email=(SELECT email FROM users WHERE id=?)", (uid,))
-        c.execute("DELETE FROM users WHERE id=?", (uid,))
     for p in paths:
         try:
             os.remove(p)
         except OSError:
             pass
+    _acct("DELETE FROM users WHERE id=?", (uid,))
 
 
 # ---- runs -----------------------------------------------------------------

@@ -28,36 +28,6 @@ def data_dir() -> Path:
     return p
 
 
-def _device(path) -> int:
-    return os.stat(path).st_dev
-
-
-def _hosted() -> bool:
-    """Running inside a container or on a known hosting platform (not on a developer's own machine)."""
-    return Path("/.dockerenv").exists() or any(env(k) for k in
-           ("RENDER", "RENDER_SERVICE_ID", "DYNO", "FLY_APP_NAME", "RAILWAY_ENVIRONMENT", "KUBERNETES_SERVICE_HOST", "K_SERVICE"))
-
-
-def storage_status() -> dict:
-    """Will accounts, models and uploads survive a restart?
-
-    On hosts such as Render the container's own filesystem is erased on every restart, redeploy and idle sleep.
-    Only a mounted disk/volume survives. We are on temporary storage when we run inside a container or a
-    known host AND the data folder is on the same device as "/" (not a separately mounted volume).
-    """
-    p = data_dir()
-    try:
-        separate = _device(p) != _device("/")
-    except OSError:
-        separate = True
-    temporary = _hosted() and not separate and not env_bool("STORAGE_IS_PERSISTENT")
-    return {"persistent": not temporary, "path": str(p),
-            "warning": None if not temporary else
-            "This server is using temporary storage. Accounts, models and results are erased every time it restarts, redeploys "
-            "or goes to sleep, so you would have to register again. The person who runs this site must attach a persistent "
-            "disk (on Render: Disks, mount path /data, with DATA_DIR=/data) and then register once more."}
-
-
 MAX_UPLOAD_MB = env_int("MAX_UPLOAD_MB", 25)
 
 # Adjustable at runtime from the Settings tab (stored in the database).

@@ -3,7 +3,7 @@ plugins { id 'com.android.application' }
 // Backend URL baked into the APK:  gradle assembleDebug -PSERVER_URL=https://your-server
 def serverUrl = (project.findProperty('SERVER_URL') ?: 'http://10.0.2.2:8000').toString()
 
-// Optional fixed signing key (keeps the same signature across builds, which Play Store updates need)
+// Optional fixed signing key (only needed if you later publish updates, for example on the Play Store)
 def ksFile = project.findProperty('KEYSTORE_FILE')
 
 android {
@@ -13,8 +13,8 @@ android {
         applicationId 'com.churn.platform'
         minSdk 24
         targetSdk 34
-        versionCode 4
-        versionName '4.0'
+        versionCode 5
+        versionName '6.0'
         buildConfigField 'String', 'SERVER_URL', "\"${serverUrl}\""
         // Plain HTTP is only allowed when you build against an http:// address (local testing).
         manifestPlaceholders = [cleartext: serverUrl.startsWith('http://') ? 'true' : 'false']
@@ -37,5 +37,3 @@ android {
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
 }
 
-dependencies {
-}

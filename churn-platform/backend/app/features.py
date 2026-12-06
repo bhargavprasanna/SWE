@@ -286,26 +286,14 @@ def side_columns(spec: dict, df: pd.DataFrame):
 def schema_check(spec: dict, df: pd.DataFrame) -> dict:
     """Compare a test file with the schema a model was trained on.
 
-    status: match (every model column present and usable), partial (some missing or unusable, scoring would
-    fill training medians) or mismatch (cannot be scored: under half the model columns usable).
+    status: match (every model column present), partial (some missing, scoring would fill training
+    medians) or mismatch (cannot be scored: under half the model columns found).
     """
     df = df.copy()
     df.columns = [str(c).strip() for c in df.columns]
     cols = list(dict.fromkeys(list(spec["numeric"]) + list(spec["boolean"]) + list(spec["categorical"])))
-    missing, type_problems, matched = [], [], {}
-    for c in cols:
-        src = find_col(df, c)
-        if src is None:
-            missing.append(c)
-            continue
-        matched[c] = src
-        s = df[src]
-        if c in spec["categorical"] or c in spec.get("dates", {}):
-            continue
-        ok = pd.to_numeric(s, errors="coerce").notna().mean() if c in spec["numeric"] else s.astype(str).str.strip().str.lower().isin(BIN).mean()
-        if len(s) and ok < 0.5:
-            type_problems.append({"column": c, "found_as": src, "expected": "numbers" if c in spec["numeric"] else "yes/no values"})
-    known = set(matched.values()) | {find_col(df, spec.get(k)) for k in
+    missing = [c for c in cols if find_col(df, c) is None]
+    known = {find_col(df, c) for c in cols} | {find_col(df, spec.get(k)) for k in
              ("id_col", "plan_col", "revenue_col", "email_col", "name_col", "phone_col", "consent_col", "label_col")}
     extra = [c for c in df.columns if c not in known and c is not None]
     idc = spec.get("id_col")
@@ -316,18 +304,16 @@ def schema_check(spec: dict, df: pd.DataFrame) -> dict:
         unseen = rep["unseen_levels"]
     except Exception:
         pass
-    usable = len(cols) - len(missing) - len(type_problems)
-    if not cols or usable / len(cols) < .5:
+    matched = len(cols) - len(missing)
+    if not cols or matched / len(cols) < .5:
         status = "mismatch"
-    elif missing or id_missing or type_problems:
+    elif missing or id_missing:
         status = "partial"
     else:
         status = "match"
-    bad = len(missing) + len(type_problems)
     msg = {"match": "The file matches the schema the model was trained on.",
-           "partial": f"{bad} model column(s) are missing or unusable; scoring would fill them with training medians, which lowers accuracy."
+           "partial": f"{len(missing)} model column(s) are missing; scoring would fill them with training medians, which lowers accuracy."
                       + (f" The ID column '{idc}' is also missing, so rows will be numbered." if id_missing else ""),
-           "mismatch": f"Only {usable} of {len(cols)} model columns were found and usable. This file does not have the columns the model was trained on."}[status]
+           "mismatch": f"Only {matched} of {len(cols)} model columns were found. Upload a file with the same columns used for training."}[status]
     return {"status": status, "message": msg, "rows": int(len(df)), "expected_columns": cols, "missing": missing,
-            "type_problems": type_problems, "matched": matched, "found_columns": [str(c) for c in df.columns][:60],
-            "id_column": idc, "id_missing": id_missing, "extra_columns": extra[:30], "unseen_levels": unseen}
+            "id_column": idc, "id_missing": id_missing, "extra_columns": extra[:20], "unseen_levels": unseen}

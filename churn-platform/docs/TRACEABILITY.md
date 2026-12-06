@@ -32,7 +32,7 @@ Follows *Software Requirements Engineering Report: Agentic AI-Based Churn Predic
 |---|---|---|---|
 | Performance | latency per prediction, batch throughput | every prediction records seconds, customers per second and ms per customer (shown on the dashboard) | Measured; no target is claimed. Agree targets with stakeholders |
 | Reliability and availability | uptime target, retries | bounded retries (agents, SMTP, Stripe, CRM), results in SQLite, health check, restart policy | Single instance; no uptime figure claimed |
-| Security and privacy | encryption in transit and at rest, role-based access, privacy regulations | HTTPS when deployed; scrypt passwords, signed expiring tokens, login throttling; **roles (admin, client)** with admin limited to account management; per-user isolation; contact data kept out of prompts and CRM payloads; account deletion | At-rest encryption relies on an encrypted disk/volume (not application-level). Compliance (GDPR etc.) remains the operator's responsibility |
+| Security and privacy | encryption in transit and at rest, role-based access, privacy regulations | HTTPS when deployed; username + scrypt-hashed passwords stored server-side (optionally in an external Postgres), signed expiring tokens, login throttling; **roles (admin, client)** with admin limited to account management; per-user isolation; contact data kept out of prompts and CRM payloads; account deletion | At-rest encryption relies on an encrypted disk/volume (not application-level). Compliance (GDPR etc.) remains the operator's responsibility |
 | Usability and accessibility | WCAG, user testing | keyboard operable, labelled controls, focus styles, skip link, not colour-only, reduced motion | Designed to WCAG 2.1 AA practices; no formal audit or user test done |
 | Scalability and maintainability | growth, modular agents, monitoring | modular agents and graphs, configuration per client, logs; scale-out needs PostgreSQL and a job queue | Single-node SQLite |
 
@@ -60,13 +60,3 @@ Follows *Software Requirements Engineering Report: Agentic AI-Based Churn Predic
 
 ## 7. Known gaps against the report
 Incoming Stripe webhooks and a durable job queue; application-level encryption at rest; a formal WCAG audit; agreed numeric performance and uptime targets; CRM adapters beyond the generic signed webhook. They are listed so they can be prioritised in the next iteration.
-
-
-## Added in v6
-| Need | Where it is met |
-|---|---|
-| Test file does not match the trained schema: warn the user with specifics | `features.schema_check` (missing, wrong type, found, extra columns) and the popup in `static/app.js` (`schemaDialog`) |
-| Continue prediction after a mismatch using general AI | `POST /api/predict/general`, `general_ai.py`, `workflows._prepare_general`; tests in `tests/test_v6.py` |
-| No customer data to the AI | `general_ai.private_columns` hides id, contact and consent columns; Groq receives names, types and aggregates only (tested) |
-| Normal sign-up only | Google and passwordless sign-in removed (`tests/test_accounts.py::test_there_is_no_google_or_passwordless_sign_in`) |
-| Accounts must persist | `settings.storage_status`, red warning banners, `/api/health`, Docker entrypoint, `render.yaml` (tests in `tests/test_v6.py`) |

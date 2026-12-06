@@ -1,4 +1,4 @@
-"""FastAPI app: datasets -> train -> predict (or general-AI predict) -> customers + email drafts."""
+"""FastAPI app: datasets -> train -> predict -> offers -> approve -> send (each a separate step)."""
 from __future__ import annotations
 
 import csv
@@ -18,9 +18,6 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import analyst, auth, connectors, crm, features, llm, mailer, storage, workflows
-import logging
-from .explain import explain
-from .settings import storage_status
 from .errors import EmailError, TransientError, ValidationError
 from .features import EMAIL_RE, detect_roles
 from .settings import MAX_UPLOAD_MB, data_dir, env, env_bool, env_int
@@ -31,6 +28,17 @@ STATIC = Path(__file__).parent / "static"
 if env("CORS_ORIGINS"):
     app.add_middleware(CORSMiddleware, allow_origins=[o.strip() for o in env("CORS_ORIGINS").split(",")],
                        allow_methods=["*"], allow_headers=["*"])
+
+
+def storage_is_temporary() -> bool:
+    """True when running on a host (Render) whose data folder is NOT on a permanent disk: accounts and files vanish on restart."""
+    import os
+    if env_bool("DATA_PERSISTENT", False) or not (os.environ.get("RENDER") or env_bool("WARN_IF_TEMPORARY", False)):
+        return False
+    try:
+        return os.stat(data_dir()).st_dev == os.stat("/").st_dev       # a mounted disk is a different device from the container's own files
+    except OSError:
+        return False
 
 
 def current_user(authorization: str = Header(default=None)) -> dict:
@@ -99,28 +107,26 @@ def run_view(r: dict, full: bool = True) -> dict:
     return out
 
 
-_st = storage_status()
-if _st["warning"]:
-    logging.getLogger("uvicorn.error").warning("TEMPORARY STORAGE: %s (data folder: %s)", _st["warning"], _st["path"])
-
-
 # ------------------------------------------------------------------ health
 @app.get("/api/health")
 def health():
-    st = storage_status()
-    return {"ok": True, "workflow_engine": "LangGraph", "login_required": True, "version": "6.0",
-            "persistent_storage": st["persistent"], "storage_warning": st["warning"]}
+    return {"ok": True, "workflow_engine": "LangGraph", "login_required": True, "version": "6.0"}
 
 
 # ------------------------------------------------------------ accounts
 class SignupReq(BaseModel):
-    email: str = Field(max_length=254)
+    username: str = Field(max_length=60)
     password: str = Field(max_length=200)
     name: str = Field(default="", max_length=80)
 
 
 class LoginReq(BaseModel):
-    email: str = Field(max_length=254)
+    username: str = Field(max_length=60)
+    password: str = Field(max_length=200)
+
+
+class PasswordReq(BaseModel):
+    current: str = Field(default="", max_length=200)
     password: str = Field(max_length=200)
 
 
@@ -133,49 +139,24 @@ def _auth_call(fn, *a):
 
 @app.get("/api/auth/config")
 def auth_config():
-    return {"storage_warning": storage_status()["warning"], "email_codes": auth.mail_on(), "signup_open": env("ALLOW_SIGNUP", "true").lower() in {"1", "true", "yes", "on"}}
+    temp = storage_is_temporary()
+    return {"signup_open": env("ALLOW_SIGNUP", "true").lower() in {"1", "true", "yes", "on"}, "ephemeral_storage": temp,
+            "accounts_kept": (not temp) or storage.external_db() is not None}
 
 
 @app.post("/api/auth/signup")
 def signup(body: SignupReq):
-    return _auth_call(auth.signup, body.email, body.password, body.name)
+    return _auth_call(auth.signup, body.username, body.password, body.name)
 
 
 @app.post("/api/auth/login")
 def login(body: LoginReq):
-    return _auth_call(auth.login, body.email, body.password)
+    return _auth_call(auth.login, body.username, body.password)
 
 
-class CodeReq(BaseModel):
-    email: str = Field(max_length=254)
-    purpose: str = Field(default="reset", max_length=10)
-
-
-class CodeCheck(BaseModel):
-    email: str = Field(max_length=254)
-    code: str = Field(max_length=12)
-    name: str = Field(default="", max_length=80)
-
-
-class ResetReq(BaseModel):
-    email: str = Field(max_length=254)
-    code: str = Field(max_length=12)
-    password: str = Field(max_length=200)
-
-
-@app.post("/api/auth/code")
-def auth_code(body: CodeReq):
-    return _auth_call(auth.request_code, body.email, body.purpose)
-
-
-@app.post("/api/auth/verify")
-def auth_verify(body: CodeCheck):
-    return _auth_call(auth.verify_email, body.email, body.code)
-
-
-@app.post("/api/auth/reset")
-def auth_reset(body: ResetReq):
-    return _auth_call(auth.reset_password, body.email, body.code, body.password)
+@app.post("/api/auth/password")
+def change_password(body: PasswordReq, u: dict = Depends(current_user)):
+    return _auth_call(auth.change_password, u, body.current, body.password)
 
 
 @app.get("/api/auth/me")
@@ -186,7 +167,13 @@ def me(u: dict = U):
 # ------------------------------------------------------------ administration
 @app.get("/api/admin/users")
 def admin_users(u: dict = Depends(admin_user)):
-    return [{**x, "disabled": bool(x["disabled"])} for x in storage.list_users()]
+    return [{"id": x["id"], "username": x["email"], "name": x["name"], "role": x["role"], "disabled": bool(x["disabled"]), "created": x["created"], "last_login": x["last_login"],
+             "datasets": x["datasets"], "models": x["models"], "runs": x["runs"]} for x in storage.list_users()]
+
+
+@app.post("/api/admin/users/{uid}/password")
+def admin_user_password(uid: str, body: PasswordReq, u: dict = Depends(admin_user)):
+    return _auth_call(auth.admin_set_password, uid, body.password)
 
 
 @app.post("/api/admin/users/{uid}/{action}")
@@ -197,7 +184,7 @@ def admin_user_action(uid: str, action: str, u: dict = Depends(admin_user)):
         raise HTTPException(400, "You cannot disable your own account.")
     if not storage.get_user(uid):
         raise HTTPException(404, "User not found")
-    storage.run_sql("UPDATE users SET disabled=? WHERE id=?", (1 if action == "disable" else 0, uid))
+    storage.set_user(uid, disabled=1 if action == "disable" else 0)
     return {"id": uid, "disabled": action == "disable"}
 
 
@@ -265,69 +252,7 @@ def delete_account(u: dict = U):
 
 @app.get("/api/ai/status")
 def ai_status(u: dict = U):
-    st = llm.status()
-    return {"configured": st["configured"], "provider": st["provider"], "model": st["model"], "email": mailer.mode(), "email_from": mailer.sender() or None}
-
-
-# ------------------------------------------------------------- audit log
-@app.get("/api/audit")
-def audit_log(run_id: Optional[str] = None, limit: int = 300, u: dict = U):
-    """Everything the system did in this account, in plain language (newest first)."""
-    if run_id:
-        runs = [own_run(run_id, u)]
-    else:
-        runs = [storage.get_run(r["id"], u["id"]) for r in storage.q("SELECT id FROM runs WHERE owner=? ORDER BY created DESC LIMIT 60", (u["id"],))]
-    out = [explain(r, ev) for r in runs if r for ev in r["audit"]]
-    out.sort(key=lambda e: e["ts"] or "", reverse=True)
-    return out[:max(1, min(limit, 1000))]
-
-
-# ------------------------------------------------------------- sample files
-SAMPLES = Path(env("SAMPLES_DIR") or Path(__file__).resolve().parents[2] / "sample_data")
-SAMPLE_INFO = {
-    "customers.csv": ("Training", "Telecom/SaaS customers with a churn column"),
-    "customers_no_labels.csv": ("Predict", "The same customers without the churn column"),
-    "spotify_users.csv": ("Training", "Music streaming users with a churn column"),
-    "netflix_users.csv": ("Training", "Video streaming users with a churn column"),
-    "amazon_customers.csv": ("Training", "E-commerce customers with a churn column"),
-    "renamed_columns_example.csv": ("Predict", "Same data, different column names: the general AI can match them"),
-    "unrelated_example.csv": ("Predict", "A different kind of file: the schema check will stop and offer the general AI"),
-}
-
-
-@app.get("/api/samples")
-def samples(u: dict = U):
-    if not SAMPLES.exists():
-        return []
-    return [{"name": p.name, "use": SAMPLE_INFO.get(p.name, ("", ""))[0], "about": SAMPLE_INFO.get(p.name, ("", ""))[1]}
-            for p in sorted(SAMPLES.glob("*.csv")) if p.name in SAMPLE_INFO]
-
-
-@app.get("/api/samples/{name}")
-def sample(name: str, u: dict = U):
-    p = SAMPLES / name
-    if "/" in name or "\\" in name or name not in SAMPLE_INFO or not p.is_file():
-        raise HTTPException(404, "No such sample")
-    return FileResponse(p, media_type="text/csv", filename=name)
-
-
-# ------------------------------------------------- email a draft to yourself
-class SelfMail(BaseModel):
-    subject: str = Field(default="Test email from Churn Platform", max_length=120)
-    body: str = Field(default="", max_length=2000)
-
-
-@app.post("/api/email/me")
-def email_me(body: SelfMail, u: dict = U):
-    """Sends to the signed-in account's own address only. Customers are never emailed by this app."""
-    if re.search(r"[\r\n]", body.subject):
-        raise HTTPException(400, "Subject must be one line")
-    text = body.body or "This is a test email. If you can read it, your email settings work."
-    try:
-        r = mailer.send_one(u["email"], body.subject, text)
-    except (TransientError, EmailError) as e:
-        raise HTTPException(502, f"The email could not be sent: {e}")
-    return {"sent": True, "to": u["email"], "mode": r["mode"]}
+    return llm.status()
 
 
 @app.get("/api/config")
@@ -473,11 +398,16 @@ class PredictReq(BaseModel):
     dataset_id: str
     model_id: Optional[str] = None
     allow_partial: bool = False          # accept a file that lacks some model columns
+    general: bool = False                # "general AI" estimate for a file that does not fit the trained model
 
 
 @app.post("/api/predict")
 def predict(body: PredictReq, bg: BackgroundTasks, u: dict = U):
     d = own_dataset(body.dataset_id, u)
+    if body.general:
+        run = storage.create_run("predict", u["id"], dataset_id=body.dataset_id, model_id=None)
+        bg.add_task(workflows.run_general_prediction, run["id"])
+        return {"run_id": run["id"], "state": "Queued", "mode": "general"}
     m = own_model(body.model_id, u) if body.model_id else storage.q1("SELECT * FROM models WHERE active=1 AND owner=?", (u["id"],))
     if not m:
         raise HTTPException(400, "Train your own model first (Train tab), then run a prediction.")
@@ -489,18 +419,6 @@ def predict(body: PredictReq, bg: BackgroundTasks, u: dict = U):
         raise HTTPException(400, "Schema differs from the training file. " + chk["message"] + (f" Missing: {', '.join(chk['missing'][:8])}." if chk["missing"] else ""))
     run = storage.create_run("predict", u["id"], dataset_id=body.dataset_id, model_id=m["id"])
     bg.add_task(workflows.run_prediction, run["id"])
-    return {"run_id": run["id"]}
-
-
-@app.post("/api/predict/general")
-def predict_general(body: PredictReq, bg: BackgroundTasks, u: dict = U):
-    """Continue with the general AI after the schema check failed: map the columns (Groq), or score the file on its own columns."""
-    d = own_dataset(body.dataset_id, u)
-    m = own_model(body.model_id, u) if body.model_id else storage.q1("SELECT * FROM models WHERE active=1 AND owner=?", (u["id"],))
-    if not m:
-        raise HTTPException(400, "Train your own model first (Train page), then run a prediction.")
-    run = storage.create_run("predict", u["id"], dataset_id=d["id"], model_id=m["id"])
-    bg.add_task(workflows.run_prediction, run["id"], True)
     return {"run_id": run["id"]}
 
 
