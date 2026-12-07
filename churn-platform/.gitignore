@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+android/app/build/
+android/.gradle/
+.venv/
+data/*
+!data/.gitkeep
+.env
